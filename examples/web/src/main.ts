@@ -1,6 +1,6 @@
 import {
+  canApprove,
   formatAmount,
-  hasRole,
   NETWORKS,
   type PreparedTransaction,
   type Proposal,
@@ -217,9 +217,7 @@ function proposalTable(snap: TreasurySnapshot, proposals: readonly Proposal[]): 
     const payment = p.action.type === "Payment" ? p.action : undefined;
     const button = el("button", { type: "button" }, "Approve") as HTMLButtonElement;
     const me = snap.members.find((m) => m.address === signer?.address);
-    // Someone who already approved gets AlreadyApproved from the simulation:
-    // an old approval may have stopped counting, and then renewing it is right.
-    button.disabled = me === undefined || !hasRole(me.roles, "Approver");
+    button.disabled = !me || !state || !canApprove(p, state, snap.members, me.address);
     button.title = !signer ? "Connect a wallet" : button.disabled ? "You are not an approver" : "";
     button.addEventListener("click", () => action(() => approve(snap.contractId, p.id)));
     return el(

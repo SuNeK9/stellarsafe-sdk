@@ -1,5 +1,6 @@
 /**
- * Create a public demo treasury on testnet with real activity, for the README.
+ * Create your own demo treasury on testnet with real activity. The shared one
+ * in the README is deployed from the stellarsafe-contracts repository.
  *
  *   npm run build && node scripts/demo-testnet.ts
  *
