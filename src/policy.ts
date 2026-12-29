@@ -2,229 +2,422 @@
  * Pure, offline evaluation of StellarSafe policies.
  *
  * These helpers mirror the contract's rules so applications can explain
- * *why* a payment would fail before spending fees on it. They are advisory:
+ * *why* a call would fail before spending fees on it. They are advisory:
  * **the contract is the only authority**. Always simulate before submitting —
  * the SDK does this automatically for every write.
  *
  * @module
  */
-import type { ContractErrorName } from "./errors.js";
-import { ValidationError } from "./errors.js";
-import type { Member, PaymentRequest, PolicyConfig, Proposal, SpendingPeriod } from "./types.js";
-import { assertAddress, assertI128, assertSymbol, assertU32, assertU64 } from "./validation.js";
+import { CONTRACT_ERROR_DESCRIPTIONS, type ContractErrorName, ValidationError } from "./errors.js";
+import { hasRole, type RoleName, toRoleMask } from "./roles.js";
+import type {
+  Action,
+  Address,
+  AssetPolicy,
+  Budget,
+  BudgetStatus,
+  Config,
+  InitConfig,
+  KnownAction,
+  Member,
+  Payment,
+  PaymentTimelock,
+  Period,
+  Proposal,
+  ProposalState,
+} from "./types.js";
+import { assertI128, assertU32, assertU64 } from "./validation.js";
+
+const HOUR = 3_600n;
+const DAY = 24n * HOUR;
+
+/** Limits enforced by the contract. Durations are in seconds. */
+export const LIMITS = Object.freeze({
+  maxMembers: 50,
+  maxAssets: 20,
+  maxTiersPerAsset: 8,
+  /** Largest page for `listProposals` and largest batch for `prune`. */
+  maxPage: 50,
+  minProposalTtl: HOUR,
+  maxProposalTtl: 90n * DAY,
+  maxGovernanceDelay: 30n * DAY,
+  maxPaymentDelay: 30n * DAY,
+  minFixedPeriod: HOUR,
+  maxFixedPeriod: 366n * DAY,
+  /** How long a closed proposal must be kept before it can be pruned. */
+  proposalRetention: 30n * DAY,
+  /** Extra limits at deployment. Governance can add more later. */
+  maxInitTiers: 60,
+  maxInitBudgets: 20,
+  maxInitAllowlist: 20,
+});
+
+/** Approvals a payment of `amount` needs: those of the highest tier it reaches. */
+export function requiredApprovals(policy: AssetPolicy, amount: bigint): number {
+  let required = 0;
+  for (const tier of policy.tiers) {
+    if (amount < tier.minAmount) break;
+    required = tier.approvals;
+  }
+  return required;
+}
+
+/** An accounting window: `start` inclusive, `end` exclusive, in Unix seconds. */
+export interface BudgetWindow {
+  /** Matches `BudgetStatus.window` and the `payment_executed` event. */
+  readonly id: bigint;
+  readonly start: bigint;
+  readonly end: bigint;
+}
 
 /**
- * Number of approvals a payment of `amount` requires: the `approvals` of the
- * threshold tier with the largest `minAmount <= amount`, or
- * `defaultApprovals` if no tier matches.
+ * The accounting window of `period` that contains `timestamp` (Unix seconds).
+ * Spending starts again at zero in each window. All windows are UTC.
  */
-export function requiredApprovals(policy: PolicyConfig, amount: bigint): number {
-  let best: { minAmount: bigint; approvals: number } | undefined;
-  for (const tier of policy.thresholds) {
-    if (amount >= tier.minAmount && (best === undefined || tier.minAmount > best.minAmount)) {
-      best = tier;
+export function budgetWindow(period: Period, timestamp: bigint): BudgetWindow {
+  assertU64(timestamp, "timestamp");
+  switch (period.type) {
+    case "Fixed": {
+      if (period.seconds <= 0n) throw new ValidationError("period.seconds must be positive");
+      const id = timestamp / period.seconds;
+      return { id, start: id * period.seconds, end: (id + 1n) * period.seconds };
     }
+    case "CalendarMonth":
+      return calendarWindow(timestamp, 1);
+    case "CalendarQuarter":
+      return calendarWindow(timestamp, 3);
+    default:
+      throw new ValidationError(`Unknown period "${period.name}"; this SDK may be out of date`);
   }
-  return best?.approvals ?? policy.defaultApprovals;
 }
 
-/** Index of the accounting period containing `timestamp` (Unix seconds). */
-export function periodIndex(period: SpendingPeriod, timestamp: bigint): bigint {
-  if (period.length <= 0n) {
-    throw new ValidationError("period.length must be greater than zero");
-  }
-  if (timestamp < period.anchor) return 0n;
-  return (timestamp - period.anchor) / period.length;
+/** Windows of `months` months, numbered from year 0. */
+function calendarWindow(timestamp: bigint, months: 1 | 3): BudgetWindow {
+  const date = new Date(Number(timestamp) * 1000);
+  const year = date.getUTCFullYear();
+  if (Number.isNaN(year)) throw new ValidationError(`timestamp ${timestamp} is out of range`);
+  const index = Math.floor(date.getUTCMonth() / months);
+  const startOf = (i: number) => BigInt(Date.UTC(year, i * months) / 1000);
+  return {
+    id: BigInt(year * (12 / months) + index),
+    start: startOf(index),
+    end: startOf(index + 1),
+  };
 }
 
-/** Start and end (exclusive) Unix seconds of the period containing `timestamp`. */
-export function periodBounds(
-  period: SpendingPeriod,
-  timestamp: bigint,
-): { index: bigint; start: bigint; end: bigint } {
-  const index = periodIndex(period, timestamp);
-  const start = period.anchor + index * period.length;
-  return { index, start, end: start + period.length };
-}
-
-/** Spending limit for a department and token, or `undefined` if none is configured. */
-export function findDepartmentLimit(
-  policy: PolicyConfig,
-  department: string,
-  token: string,
+/**
+ * Seconds `action` must wait once it has its approvals: the governance delay,
+ * or the token's payment timelock for a large payment. `undefined` means it
+ * can execute at once. A proposal's `ttl` must be longer than this.
+ *
+ * @param timelock - the payment token's timelock, from `getPaymentTimelock`.
+ */
+export function actionDelay(
+  action: Action,
+  config: Config,
+  timelock?: PaymentTimelock,
 ): bigint | undefined {
-  return policy.departmentLimits.find((l) => l.department === department && l.token === token)
-    ?.limit;
+  if (action.type !== "Payment") return config.governanceDelay;
+  return timelock && action.amount >= timelock.delayFrom ? timelock.delay : undefined;
 }
 
-/**
- * Lifecycle state of a proposal from the caller's point of view.
- *
- * - `pending`   — collecting approvals
- * - `ready`     — has enough approvals and can be executed
- * - `stale`     — the policy changed since proposal; approvals are void and it cannot execute
- * - `expired`   — ledger time is past `expiresAt`
- * - `executed`  — paid out
- * - `cancelled` — withdrawn
- */
-export type ProposalState = "pending" | "ready" | "stale" | "expired" | "executed" | "cancelled";
-
-/**
- * Derive a proposal's state.
- *
- * @param now - current ledger time in Unix seconds. Prefer ledger time over
- *   wall-clock time; they can differ by several seconds.
- * @param currentPolicyVersion - version of the policy currently in force.
- */
-export function getProposalState(
-  proposal: Proposal,
-  now: bigint,
-  currentPolicyVersion: number,
-): ProposalState {
-  if (proposal.status === "Executed") return "executed";
-  if (proposal.status === "Cancelled") return "cancelled";
-  if (now > proposal.expiresAt) return "expired";
-  if (proposal.policyVersion !== currentPolicyVersion) return "stale";
-  return proposal.approvals.length >= proposal.requiredApprovals ? "ready" : "pending";
-}
-
-/** Whether `address` may approve a proposal right now (role and not yet approved). */
-export function canApprove(
-  proposal: Proposal,
-  members: readonly Member[],
-  address: string,
-): boolean {
-  const member = members.find((m) => m.address === address);
-  if (!member || member.role === "Proposer") return false;
-  return !proposal.approvals.includes(address);
-}
-
-/** A rule a payment would break, named after the contract error it would trigger. */
+/** A rule a call would break, named after the contract error it would trigger. */
 export interface PolicyViolation {
   readonly code: ContractErrorName;
   readonly message: string;
 }
 
-/** Context for {@link checkPayment}. */
+/** Treasury state needed by {@link checkPayment}. */
 export interface CheckPaymentContext {
-  /** Current ledger time (Unix seconds). */
-  readonly now: bigint;
-  /**
-   * Amount already executed for this department and token in the current
-   * period (see `TreasuryClient.getSpending`). Defaults to `0n`.
-   */
-  readonly spent?: bigint;
+  readonly config: Config;
+  /** From `getAssetPolicy(token)`; `undefined` means the token cannot be spent. */
+  readonly policy: AssetPolicy | undefined;
+  /** From `getBudget(department, token)`; `undefined` means there is none. */
+  readonly budget: BudgetStatus | undefined;
+  /** From `isRecipientAllowed(to)`. Only matters while the allowlist is on. */
+  readonly recipientAllowed: boolean;
+  /** From `getPaymentTimelock(token)`. Used to check `ttl`. */
+  readonly timelock?: PaymentTimelock | undefined;
+  /** Seconds the proposal will be open; checked if given. */
+  readonly ttl?: bigint;
+  /** The treasury's own address, which cannot be paid; checked if given. */
+  readonly treasuryId?: Address;
 }
 
 /**
- * List every policy rule `request` would violate. An empty array means the
- * payment passes all checks the SDK can perform offline.
+ * List every rule that would stop `payment` from being paid right now. An
+ * empty array means it passes; it still needs its approvals.
+ *
+ * This is stricter than proposing: the contract accepts a proposal while
+ * payments are paused or this window's budget is used up, and only rejects it
+ * at execution, by which time either may have changed.
  */
-export function checkPayment(
-  policy: PolicyConfig,
-  request: PaymentRequest,
-  ctx: CheckPaymentContext,
-): PolicyViolation[] {
+export function checkPayment(payment: Payment, ctx: CheckPaymentContext): PolicyViolation[] {
+  const { config, policy, budget, ttl } = ctx;
   const violations: PolicyViolation[] = [];
-  const spent = ctx.spent ?? 0n;
+  const violate = (code: ContractErrorName, message: string = CONTRACT_ERROR_DESCRIPTIONS[code]) =>
+    violations.push({ code, message });
 
-  if (request.amount <= 0n) {
-    violations.push({ code: "InvalidAmount", message: "Amount must be greater than zero." });
+  if (ttl !== undefined) {
+    const delay = actionDelay({ type: "Payment", ...payment }, config, ctx.timelock);
+    if (ttl <= 0n || ttl > config.maxProposalTtl) {
+      violate("InvalidTtl", `The lifetime must be 1 to ${config.maxProposalTtl} seconds.`);
+    } else if (delay !== undefined && ttl <= delay) {
+      violate("InvalidTtl", `The lifetime must be longer than the ${delay} second timelock.`);
+    }
   }
-  if (policy.allowedTokens.length > 0 && !policy.allowedTokens.includes(request.token)) {
-    violations.push({ code: "TokenNotAllowed", message: `Token ${request.token} is not allowed.` });
+  if (config.paused) violate("Paused");
+  if (payment.amount <= 0n) violate("InvalidAmount");
+  if (payment.to === ctx.treasuryId) violate("InvalidRecipient");
+  if (policy === undefined) {
+    violate("AssetNotAllowed");
+  } else if (payment.amount > policy.maxAmount) {
+    violate("AmountExceedsCap", `The amount is above the cap of ${policy.maxAmount} per payment.`);
   }
-  if (policy.recipientAllowlistEnabled && !policy.allowedRecipients.includes(request.recipient)) {
-    violations.push({
-      code: "RecipientNotAllowed",
-      message: `Recipient ${request.recipient} is not on the allowlist.`,
-    });
-  }
-  if (request.expiresAt <= ctx.now) {
-    violations.push({ code: "InvalidExpiry", message: "Expiry must be in the future." });
-  } else if (request.expiresAt - ctx.now > policy.maxProposalTtl) {
-    violations.push({
-      code: "InvalidExpiry",
-      message: `Expiry exceeds the maximum proposal lifetime of ${policy.maxProposalTtl} seconds.`,
-    });
-  }
-  const limit = findDepartmentLimit(policy, request.department, request.token);
-  if (limit === undefined) {
-    violations.push({
-      code: "SpendingLimitExceeded",
-      message: `Department "${request.department}" has no spending limit for this token.`,
-    });
-  } else if (request.amount > 0n && spent + request.amount > limit) {
-    violations.push({
-      code: "SpendingLimitExceeded",
-      message: `Payment would bring period spending to ${spent + request.amount}, above the limit of ${limit}.`,
-    });
+  if (config.allowlistEnabled && !ctx.recipientAllowed) violate("RecipientNotAllowed");
+  if (budget === undefined) {
+    violate("BudgetNotFound");
+  } else if (payment.amount > budget.limit - budget.spent) {
+    violate("BudgetExceeded", `Only ${budget.remaining} of the budget is left in this window.`);
   }
   return violations;
 }
 
 /**
- * Validate a policy config before sending it to `set_policy`.
+ * Members whose approval counts on a proposal right now.
  *
- * @param approverCount - optional number of members with the Approver or Admin
- *   role; when given, thresholds that could never be met are rejected.
- * @throws {ValidationError} describing the first problem found.
+ * A recorded approval counts only if it was given in the current approval
+ * epoch by someone who is still an approver. The contract does not expose the
+ * epoch of payments, but `state.approvals` says how many approvals count, and
+ * epochs only go up: if any approval counts, the current epoch is the highest
+ * one recorded.
+ *
+ * @param state - from `getProposalState`, read together with `proposal`.
  */
-export function validatePolicyConfig(config: PolicyConfig, approverCount?: number): void {
-  assertU32(config.defaultApprovals, "defaultApprovals");
-  if (config.defaultApprovals < 1) {
-    throw new ValidationError("defaultApprovals must be at least 1");
-  }
-  const seenMin = new Set<bigint>();
-  config.thresholds.forEach((t, i) => {
-    assertI128(t.minAmount, `thresholds[${i}].minAmount`, { positive: true });
-    assertU32(t.approvals, `thresholds[${i}].approvals`);
-    if (t.approvals < 1) throw new ValidationError(`thresholds[${i}].approvals must be at least 1`);
-    if (seenMin.has(t.minAmount)) {
-      throw new ValidationError(`thresholds[${i}].minAmount ${t.minAmount} is duplicated`);
-    }
-    seenMin.add(t.minAmount);
-  });
-  if (approverCount !== undefined) {
-    const max = Math.max(config.defaultApprovals, ...config.thresholds.map((t) => t.approvals));
-    if (max > approverCount) {
-      throw new ValidationError(
-        `policy requires up to ${max} approvals but the treasury has only ${approverCount} approvers`,
-      );
-    }
-  }
-  config.allowedRecipients.forEach((a, i) => {
-    assertAddress(a, `allowedRecipients[${i}]`);
-  });
-  config.allowedTokens.forEach((a, i) => {
-    assertAddress(a, `allowedTokens[${i}]`);
-  });
-  const seenLimit = new Set<string>();
-  config.departmentLimits.forEach((l, i) => {
-    assertSymbol(l.department, `departmentLimits[${i}].department`);
-    assertAddress(l.token, `departmentLimits[${i}].token`);
-    assertI128(l.limit, `departmentLimits[${i}].limit`);
-    if (l.limit < 0n)
-      throw new ValidationError(`departmentLimits[${i}].limit must not be negative`);
-    const key = `${l.department}/${l.token}`;
-    if (seenLimit.has(key)) {
-      throw new ValidationError(`departmentLimits[${i}] duplicates department/token ${key}`);
-    }
-    seenLimit.add(key);
-  });
-  assertU64(config.period.anchor, "period.anchor");
-  assertU64(config.period.length, "period.length");
-  if (config.period.length === 0n)
-    throw new ValidationError("period.length must be greater than zero");
-  assertU64(config.maxProposalTtl, "maxProposalTtl");
-  if (config.maxProposalTtl === 0n)
-    throw new ValidationError("maxProposalTtl must be greater than zero");
+export function countedApprovers(
+  proposal: Proposal,
+  state: ProposalState,
+  members: readonly Member[],
+): Address[] {
+  if (state.approvals === 0) return [];
+  const epoch = Math.max(...proposal.approvals.map((a) => a.epoch));
+  return proposal.approvals
+    .filter((a) => a.epoch === epoch && holds(members, a.approver, "Approver"))
+    .map((a) => a.approver);
 }
 
-/** Fixed-length "month" used by {@link monthlyPeriod}: 30 days. */
-export const THIRTY_DAYS_SECONDS = 30n * 24n * 60n * 60n;
+/**
+ * Whether `address` can approve a proposal now: it is open, they are an
+ * approver, and they hold no approval that still counts.
+ */
+export function canApprove(
+  proposal: Proposal,
+  state: ProposalState,
+  members: readonly Member[],
+  address: Address,
+): boolean {
+  return (
+    state.status === "Pending" &&
+    holds(members, address, "Approver") &&
+    !countedApprovers(proposal, state, members).includes(address)
+  );
+}
 
-/** Convenience: a 30-day spending period starting at `anchor` (Unix seconds). */
-export function monthlyPeriod(anchor: bigint): SpendingPeriod {
-  return { anchor, length: THIRTY_DAYS_SECONDS };
+/**
+ * Whether `address` can cancel a proposal: its proposer always can, and a
+ * guardian can unless it removes a guardian or changes a guardian's roles.
+ */
+export function canCancel(
+  proposal: Proposal,
+  members: readonly Member[],
+  address: Address,
+): boolean {
+  if (proposal.status !== "Pending") return false;
+  if (proposal.proposer === address) return true;
+  const { action } = proposal;
+  const targetsGuardian =
+    (action.type === "RemoveMember" || action.type === "UpdateMember") &&
+    holds(members, action.member, "Guardian");
+  return holds(members, address, "Guardian") && !targetsGuardian;
+}
+
+/** State needed by {@link checkExecution}, all read at about the same time. */
+export interface CheckExecutionContext {
+  readonly state: ProposalState;
+  readonly members: readonly Member[];
+  /** From `getIndependentExecutor`. */
+  readonly independentExecutor: boolean;
+}
+
+/**
+ * What stops `executor` from executing a proposal now, or `undefined` if
+ * nothing known does. Unlike `state.blockedBy` this includes the executor's
+ * role and the independent-executor rule. It does not cover the outcome of
+ * governance actions or the treasury's token balance: prepare `execute` for
+ * a definitive answer.
+ */
+export function checkExecution(
+  proposal: Proposal,
+  executor: Address,
+  { state, members, independentExecutor }: CheckExecutionContext,
+): { readonly code: ContractErrorName | undefined; readonly message: string } | undefined {
+  const violation = (code: ContractErrorName): PolicyViolation => ({
+    code,
+    message: CONTRACT_ERROR_DESCRIPTIONS[code],
+  });
+  if (!holds(members, executor, "Executor")) return violation("Unauthorized");
+  if (
+    state.status === "Pending" &&
+    independentExecutor &&
+    countedApprovers(proposal, state, members).includes(executor)
+  ) {
+    return violation("ExecutorApproved");
+  }
+  const { blockedBy } = state;
+  return blockedBy && { code: blockedBy.name, message: blockedBy.message };
+}
+
+function holds(members: readonly Member[], address: Address, role: RoleName): boolean {
+  const member = members.find((m) => m.address === address);
+  return member !== undefined && hasRole(member.roles, role);
+}
+
+/** @throws {ValidationError} if the contract would reject the policy as `InvalidPolicy`. */
+export function validateAssetPolicy(policy: AssetPolicy, path = "policy"): void {
+  assertI128(policy.maxAmount, `${path}.maxAmount`, { positive: true });
+  const { tiers } = policy;
+  if (tiers.length < 1 || tiers.length > LIMITS.maxTiersPerAsset) {
+    throw new ValidationError(
+      `${path}.tiers must have 1 to ${LIMITS.maxTiersPerAsset} tiers, got ${tiers.length}`,
+    );
+  }
+  tiers.forEach((tier, i) => {
+    const at = `${path}.tiers[${i}]`;
+    const previous = tiers[i - 1];
+    assertI128(tier.minAmount, `${at}.minAmount`);
+    assertU32(tier.approvals, `${at}.approvals`);
+    if (tier.approvals < 1) throw new ValidationError(`${at}.approvals must be at least 1`);
+    if (previous === undefined) {
+      if (tier.minAmount !== 0n) throw new ValidationError(`${at}.minAmount must be 0`);
+      return;
+    }
+    if (tier.minAmount <= previous.minAmount) {
+      throw new ValidationError(`${at}.minAmount must be greater than the previous tier's`);
+    }
+    if (tier.approvals < previous.approvals) {
+      throw new ValidationError(`${at}.approvals must not be less than the previous tier's`);
+    }
+    if (tier.minAmount > policy.maxAmount) {
+      throw new ValidationError(`${at}.minAmount must not exceed maxAmount`);
+    }
+  });
+}
+
+/** @throws {ValidationError} if the contract would reject the budget as `InvalidBudget`. */
+export function validateBudget(budget: Budget, path = "budget"): void {
+  assertI128(budget.limit, `${path}.limit`, { positive: true });
+  if (budget.period.type === "Fixed") {
+    assertRange(
+      budget.period.seconds,
+      LIMITS.minFixedPeriod,
+      LIMITS.maxFixedPeriod,
+      `${path}.period.seconds`,
+    );
+  }
+}
+
+/** @throws {ValidationError} if the contract would reject the timelock. */
+export function validatePaymentTimelock(timelock: PaymentTimelock, path = "timelock"): void {
+  assertI128(timelock.delayFrom, `${path}.delayFrom`, { positive: true });
+  assertRange(timelock.delay, 1n, LIMITS.maxPaymentDelay, `${path}.delay`);
+}
+
+/**
+ * Check an action the way the contract does when it is proposed, except for
+ * rules that depend on the treasury's state.
+ *
+ * @throws {ValidationError} describing the first problem found.
+ */
+export function validateAction(action: KnownAction): void {
+  switch (action.type) {
+    case "Payment":
+      assertI128(action.amount, "amount", { positive: true });
+      break;
+    case "SetGovernanceThreshold":
+      assertU32(action.threshold, "threshold");
+      if (action.threshold < 1) throw new ValidationError("threshold must be at least 1");
+      break;
+    case "SetMaxProposalTtl":
+      assertRange(action.seconds, LIMITS.minProposalTtl, LIMITS.maxProposalTtl, "seconds");
+      break;
+    case "SetGovernanceDelay":
+      assertRange(action.seconds, 0n, LIMITS.maxGovernanceDelay, "seconds");
+      break;
+    case "SetAssetPolicy":
+      validateAssetPolicy(action.policy);
+      break;
+    case "SetBudget":
+      validateBudget(action.budget);
+      break;
+    case "SetPaymentTimelock":
+      validatePaymentTimelock(action.timelock);
+      break;
+  }
+}
+
+/**
+ * Check a starting state the way the contract's constructor does.
+ *
+ * @throws {ValidationError} describing the first problem found.
+ */
+export function validateInitConfig(init: InitConfig): void {
+  const tierCount = init.assetPolicies.reduce((sum, a) => sum + a.policy.tiers.length, 0);
+  assertCount(init.members.length, 1, LIMITS.maxMembers, "members");
+  assertCount(init.assetPolicies.length, 0, LIMITS.maxAssets, "assetPolicies");
+  assertCount(tierCount, 0, LIMITS.maxInitTiers, "tiers over all assetPolicies");
+  assertCount(init.budgets.length, 0, LIMITS.maxInitBudgets, "budgets");
+  assertCount(init.allowlist.length, 0, LIMITS.maxInitAllowlist, "allowlist");
+
+  const masks = init.members.map((m, i) => toRoleMask(m.roles, `members[${i}].roles`));
+  for (const role of ["Proposer", "Approver", "Executor"] as const) {
+    if (!masks.some((mask) => hasRole(mask, role))) {
+      throw new ValidationError(`members must include at least one ${role}`);
+    }
+  }
+  const approvers = masks.filter((mask) => hasRole(mask, "Approver")).length;
+  assertU32(init.governanceThreshold, "governanceThreshold");
+  assertCount(init.governanceThreshold, 1, approvers, "governanceThreshold (limited by approvers)");
+
+  assertRange(init.maxProposalTtl, LIMITS.minProposalTtl, LIMITS.maxProposalTtl, "maxProposalTtl");
+  assertRange(init.governanceDelay, 0n, LIMITS.maxGovernanceDelay, "governanceDelay");
+  if (init.governanceDelay >= init.maxProposalTtl) {
+    throw new ValidationError("governanceDelay must be shorter than maxProposalTtl");
+  }
+
+  init.assetPolicies.forEach(({ policy }, i) => {
+    const path = `assetPolicies[${i}].policy`;
+    validateAssetPolicy(policy, path);
+    const most = policy.tiers.at(-1)?.approvals ?? 0;
+    if (most > approvers) {
+      throw new ValidationError(
+        `${path} needs up to ${most} approvals but there are only ${approvers} approvers`,
+      );
+    }
+  });
+  init.budgets.forEach(({ budget }, i) => {
+    validateBudget(budget, `budgets[${i}].budget`);
+  });
+}
+
+function assertRange(value: bigint, min: bigint, max: bigint, field: string): void {
+  assertU64(value, field);
+  if (value < min || value > max) {
+    throw new ValidationError(`${field} must be between ${min} and ${max} seconds, got ${value}`);
+  }
+}
+
+function assertCount(value: number, min: number, max: number, field: string): void {
+  if (value < min || value > max) {
+    throw new ValidationError(`${field} must be between ${min} and ${max}, got ${value}`);
+  }
 }
