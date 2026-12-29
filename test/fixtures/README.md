@@ -1,8 +1,9 @@
 # Test fixtures
 
-`stellarsafe_treasury.wasm` is the release build of
-[`stellarsafe-contracts/contracts/treasury`](https://github.com/stellarsafe-labs/stellarsafe-contracts),
-built with `stellar contract build` (stellar-cli 28, soroban-sdk 29.0.1).
+`stellarsafe_treasury.wasm` is the treasury contract from the
+[`stellarsafe-contracts`](https://github.com/stellarsafe-labs/stellarsafe-contracts)
+release named in [`contract.lock.json`](../../contract.lock.json). The lock file
+also holds its SHA-256. The contract is unaudited: testnet only.
 
 It is used by:
 
@@ -10,10 +11,12 @@ It is used by:
   spec embedded in the wasm.
 - `test/integration/lifecycle.e2e.test.ts` — deploys it to testnet.
 
-SHA-256: see `stellarsafe_treasury.wasm.sha256`.
-
-To update after a contract change, run from this repository:
+To move to a new contract release, set `tag` and `wasm.sha256` in the lock file
+(the hash is in the release's `SHA256SUMS`), then run:
 
 ```sh
-scripts/sync-contract-wasm.sh ../stellarsafe-contracts
+npm run sync:contract
 ```
+
+The script fails, and leaves the fixture alone, if the download does not match
+the hash.

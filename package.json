@@ -58,6 +58,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:integration": "STELLARSAFE_INTEGRATION=1 vitest run",
+    "sync:contract": "node scripts/sync-contract-wasm.ts",
     "check:exports": "publint && attw --pack . --profile node16",
     "docs": "typedoc",
     "prepublishOnly": "npm run clean && npm run build && npm run check:exports",
