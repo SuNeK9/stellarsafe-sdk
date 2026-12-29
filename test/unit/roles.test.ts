@@ -18,7 +18,7 @@ describe("roles", () => {
     expect(hasRole(5, "Approver")).toBe(false);
   });
 
-  it.each([[[]], [0], [16], [1.5], [["Admin"]], [["toString"]]])("rejects %j", (roles) => {
+  it.each([[[]], [0], [16], [1.5], [["Owner"]], [["toString"]]])("rejects %j", (roles) => {
     expect(() => toRoleMask(roles as never, "members[0].roles")).toThrow(/^members\[0\]\.roles/);
   });
 });

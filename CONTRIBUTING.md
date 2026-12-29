@@ -21,6 +21,8 @@ src/
   treasury.ts      TreasuryClient: typed reads and writes for one treasury
   transaction.ts   build → simulate → assemble → sign → submit pipeline
   codec.ts         strict ScVal encoders/decoders for contract types
+  governance.ts    one propose… helper per governance action
+  roles.ts         role names and bitmasks
   events.ts        contract event decoding
   policy.ts        offline policy evaluation helpers (advisory)
   amount.ts        exact decimal ⇄ bigint conversion
@@ -29,8 +31,9 @@ src/
 test/
   unit/            fast tests; the RPC is faked (test/helpers/fake-rpc.ts)
   integration/     testnet tests, opt-in
+  fixtures/        the released contract wasm, pinned by contract.lock.json
 docs/
-  CONTRACT_INTERFACE.md   the interface the SDK and contract share
+  CONTRACT_INTERFACE.md   the contract interface the SDK targets
 ```
 
 ## Standards
@@ -40,8 +43,9 @@ docs/
 - **Tests required** for every behaviour change. Coverage thresholds are
   enforced in CI (90% lines/functions/statements, 85% branches).
 - **Public API changes** need TSDoc comments and a README update if user-facing.
-- **Contract interface changes** must update `docs/CONTRACT_INTERFACE.md`
-  and be coordinated with `stellarsafe-contracts`.
+- **The contract is the source of truth.** Interface changes happen in
+  `stellarsafe-contracts` first. To adopt a new contract release, follow
+  [docs/CONTRACT_INTERFACE.md](docs/CONTRACT_INTERFACE.md#moving-to-a-new-contract-release).
 - No new runtime dependencies without discussion in an issue first.
 
 ## Changesets
