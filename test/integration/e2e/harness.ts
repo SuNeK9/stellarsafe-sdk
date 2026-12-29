@@ -14,6 +14,10 @@ import { expect } from "vitest";
 import {
   ContractError,
   type ContractErrorName,
+  canApprove,
+  canCancel,
+  checkExecution,
+  countedApprovers,
   type InitConfig,
   keypairSigner,
   NETWORKS,
@@ -57,6 +61,17 @@ export async function expectContractError(
   );
   expect(err, `expected ${name}, got ${String(err)}`).toBeInstanceOf(ContractError);
   expect((err as ContractError).contractErrorName).toBe(name);
+}
+
+/** The contract error a call is rejected with, or `undefined` if it would succeed. */
+async function rejection(call: Promise<unknown>): Promise<ContractErrorName | undefined> {
+  try {
+    await call;
+    return undefined;
+  } catch (err) {
+    if (err instanceof ContractError && err.contractErrorName) return err.contractErrorName;
+    throw err;
+  }
 }
 
 /**
@@ -173,6 +188,42 @@ export async function setup(label: string, treasuryFunds: bigint) {
     return tx(`${what}: execute`, as.alice.execute({ proposalId }));
   };
 
+  /**
+   * Compare the offline helpers with the contract, for one proposal and every
+   * account: who may approve, cancel and execute, and why not.
+   */
+  const checkHelpers = async (proposalId: bigint) => {
+    const [proposal, state, members, independentExecutor] = await Promise.all([
+      safe.getProposal(proposalId),
+      safe.getProposalState(proposalId),
+      safe.getMembers(),
+      safe.getIndependentExecutor(),
+    ]);
+    expect(countedApprovers(proposal, state, members)).toHaveLength(state.approvals);
+    await Promise.all(
+      Object.entries({ alice, bob, carol, guardian, stranger }).map(async ([who, { address }]) => {
+        const [approve, cancel, execute] = await Promise.all([
+          rejection(safe.approve({ approver: address, proposalId })),
+          rejection(safe.cancel({ caller: address, proposalId })),
+          rejection(safe.execute({ executor: address, proposalId })),
+        ]);
+        const context = { state, members, independentExecutor };
+        expect(
+          {
+            approve: canApprove(proposal, state, members, address),
+            cancel: canCancel(proposal, members, address),
+            execute: checkExecution(proposal, address, context)?.code,
+          },
+          `${who} on proposal ${proposalId}`,
+        ).toEqual({
+          approve: approve === undefined,
+          cancel: cancel === undefined,
+          execute,
+        });
+      }),
+    );
+  };
+
   /** Types of every event the treasury emitted, in order, read back from RPC. */
   const history = async () => {
     const seen: StellarSafeEventType[] = [];
@@ -204,6 +255,7 @@ export async function setup(label: string, treasuryFunds: bigint) {
     payment,
     govern,
     waitUntil,
+    checkHelpers,
     history,
     signers: { alice, bob, carol, guardian, stranger },
     recipient,

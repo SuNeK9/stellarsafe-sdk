@@ -31,11 +31,9 @@ describe.skipIf(!enabled)(`pause on ${networkName}`, () => {
       safe.execute({ executor: signers.alice.address, proposalId: id }),
       "Paused",
     );
+    await h.checkHelpers(id);
 
-    const { result: unpauseId } = await tx(
-      "propose Unpause",
-      as.bob.propose({ action: { type: "Unpause" }, ttl: HOUR }),
-    );
+    const { result: unpauseId } = await tx("propose Unpause", as.bob.proposeUnpause({ ttl: HOUR }));
     await h.govern("Unpause", unpauseId);
     expect((await safe.getConfig()).paused).toBe(false);
     await tx("execute: 1 XLM paid", as.alice.execute({ proposalId: id }));

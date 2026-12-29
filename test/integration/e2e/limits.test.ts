@@ -1,5 +1,6 @@
 /** Roles, limits, budget accounting and relayed fees. */
 import { beforeAll, describe, expect, it } from "vitest";
+import { type ContractErrorName, checkPayment } from "../../../src/index.js";
 import {
   enabled,
   expectContractError,
@@ -31,19 +32,39 @@ describe.skipIf(!enabled)(`limits on ${networkName}`, () => {
 
   it("blocks recipients, tokens, departments, amounts and lifetimes outside the rules", async () => {
     const { safe, payment, signers } = h;
-    const propose = (p: ReturnType<typeof payment>) =>
-      safe.proposePayment({ proposer: signers.bob.address, ...p });
+    const config = await safe.getConfig();
+    /** The contract rejects the proposal, and `checkPayment` predicts it. */
+    const blocked = async (p: ReturnType<typeof payment>, name: ContractErrorName) => {
+      const { ttl, ...pay } = p;
+      const [policy, budget, recipientAllowed, timelock] = await Promise.all([
+        safe.getAssetPolicy(pay.token),
+        safe.getBudget(pay.department, pay.token),
+        safe.isRecipientAllowed(pay.to),
+        safe.getPaymentTimelock(pay.token),
+        expectContractError(safe.proposePayment({ proposer: signers.bob.address, ...p }), name),
+      ]);
+      const context = { config, policy, budget, recipientAllowed, timelock, ttl };
+      expect(checkPayment(pay, context).map((v) => v.code)).toContain(name);
+    };
     await Promise.all([
-      expectContractError(
-        propose(payment(XLM, { to: signers.stranger.address })),
-        "RecipientNotAllowed",
-      ),
-      expectContractError(propose(payment(XLM, { token: safe.contractId })), "AssetNotAllowed"),
-      expectContractError(propose(payment(XLM, { department: 2 })), "BudgetNotFound"),
-      expectContractError(propose(payment(51n * XLM)), "AmountExceedsCap"),
-      expectContractError(propose(payment(21n * XLM)), "BudgetExceeded"),
-      expectContractError(propose({ ...payment(XLM), ttl: 90_000n }), "InvalidTtl"),
+      blocked(payment(XLM, { to: signers.stranger.address }), "RecipientNotAllowed"),
+      blocked(payment(XLM, { token: safe.contractId }), "AssetNotAllowed"),
+      blocked(payment(XLM, { department: 2 }), "BudgetNotFound"),
+      blocked(payment(51n * XLM), "AmountExceedsCap"),
+      blocked(payment(21n * XLM), "BudgetExceeded"),
+      blocked({ ...payment(XLM), ttl: 90_000n }, "InvalidTtl"),
     ]);
+  });
+
+  it("expires proposals", async () => {
+    const { safe, as, tx, payment } = h;
+    const { result: id } = await tx(
+      "propose 1 XLM for 1 second",
+      as.bob.proposePayment({ ...payment(XLM), ttl: 1n }),
+    );
+    await h.waitUntil((await safe.getProposal(id)).expiresAt + 1n);
+    expect((await safe.getProposalState(id)).status).toBe("Expired");
+    await h.checkHelpers(id);
   });
 
   it("checks what was already spent when executing", async () => {

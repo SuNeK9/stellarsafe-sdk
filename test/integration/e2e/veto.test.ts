@@ -21,8 +21,9 @@ describe.skipIf(!enabled)(`veto on ${networkName}`, () => {
     const { safe, as, tx, signers } = h;
     const { result: id } = await tx(
       "propose AddMember(stranger)",
-      as.alice.propose({
-        action: { type: "AddMember", member: signers.stranger.address, roles: 7 },
+      as.alice.proposeAddMember({
+        member: signers.stranger.address,
+        roles: ["Proposer", "Approver", "Executor"],
         ttl: HOUR,
       }),
     );
@@ -38,21 +39,20 @@ describe.skipIf(!enabled)(`veto on ${networkName}`, () => {
       "ProposalNotPending",
     );
     expect(await safe.getRoles(signers.stranger.address)).toBe(0);
+    await h.checkHelpers(id);
   });
 
   it("does not let a guardian veto a change to a guardian", async () => {
     const { safe, as, tx, signers } = h;
     const { result: id } = await tx(
       "propose RemoveMember(guardian)",
-      as.alice.propose({
-        action: { type: "RemoveMember", member: signers.guardian.address },
-        ttl: HOUR,
-      }),
+      as.alice.proposeRemoveMember({ member: signers.guardian.address, ttl: HOUR }),
     );
     await expectContractError(
       safe.cancel({ caller: signers.guardian.address, proposalId: id }),
       "Unauthorized",
     );
+    await h.checkHelpers(id);
     await tx("alice withdraws it", as.alice.cancel({ proposalId: id }));
   });
 });
