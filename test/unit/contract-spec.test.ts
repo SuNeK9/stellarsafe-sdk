@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { contract, type xdr } from "@stellar/stellar-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
+import { parseLock } from "../../scripts/sync-contract-wasm.js";
 import { enc, encodeMember } from "../../src/codec.js";
 import {
   ContractErrorCode,
@@ -140,11 +141,10 @@ function okType(fn: string): TypeDef {
 describe("contract interface conformance", () => {
   it("uses the recorded contract build", () => {
     const wasm = readFileSync(new URL("../fixtures/stellarsafe_treasury.wasm", import.meta.url));
-    const recorded = readFileSync(
-      new URL("../fixtures/stellarsafe_treasury.wasm.sha256", import.meta.url),
-      "utf8",
-    ).trim();
-    expect(createHash("sha256").update(wasm).digest("hex")).toBe(recorded);
+    const lock = parseLock(
+      readFileSync(new URL("../../contract.lock.json", import.meta.url), "utf8"),
+    );
+    expect(createHash("sha256").update(wasm).digest("hex")).toBe(lock.wasm.sha256);
   });
 
   it("error codes match the contract exactly", () => {
