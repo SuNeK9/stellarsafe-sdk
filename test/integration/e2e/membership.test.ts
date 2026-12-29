@@ -14,13 +14,11 @@ describe.skipIf(!enabled)(`membership on ${networkName}`, () => {
     await tx("carol approves", as.carol.approve({ proposalId: paymentId }));
     const { result: id } = await tx(
       "propose RemoveMember(carol)",
-      as.alice.propose({
-        action: { type: "RemoveMember", member: signers.carol.address },
-        ttl: HOUR,
-      }),
+      as.alice.proposeRemoveMember({ member: signers.carol.address, ttl: HOUR }),
     );
     await h.govern("RemoveMember", id);
     expect(await safe.getRoles(signers.carol.address)).toBe(0);
     expect((await safe.getProposalState(paymentId)).approvals).toBe(0);
+    await h.checkHelpers(paymentId);
   }, 240_000);
 });

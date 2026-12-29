@@ -5,7 +5,8 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "0 6 * * *" # nightly e2e against testnet
+    - cron: "0 6 * * *" # nightly, against the pinned contract release on testnet
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -62,10 +63,33 @@ jobs:
       - run: npm run build
         working-directory: examples/web
 
+  contract:
+    name: Pinned contract release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Download the release named in contract.lock.json again: it must still
+      # match the lock file, the committed copy and its build attestation.
+      - run: npm run sync:contract
+      - run: git diff --exit-code -- test/fixtures
+      - name: Verify the build attestation
+        run: |
+          gh attestation verify test/fixtures/stellarsafe_treasury.wasm \
+            --repo "$(jq -r .repository contract.lock.json)" \
+            --source-ref "refs/tags/$(jq -r .tag contract.lock.json)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: npx vitest run test/unit/contract-spec.test.ts
+
   e2e:
     name: Testnet end-to-end
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, contract]
     # Testnet is shared infrastructure: run on main and nightly, not on every PR.
     if: github.event_name != 'pull_request'
     timeout-minutes: 20
@@ -78,4 +102,11 @@ jobs:
       - run: npm ci
       - run: npm run test:e2e
         env:
+          STELLAR_RPC_URL: ${{ vars.STELLAR_RPC_URL }}
+      - name: Read the shared demo treasury
+        if: ${{ !cancelled() }}
+        run: npx vitest run test/integration/testnet.test.ts
+        env:
+          STELLARSAFE_INTEGRATION: "1"
+          STELLARSAFE_TREASURY_ID: CDZOHWYXMD3MRVADMULV2AYZTTPEHWUGUHTB4QV7WPVQE6QEUQZ7NTG4
           STELLAR_RPC_URL: ${{ vars.STELLAR_RPC_URL }}
